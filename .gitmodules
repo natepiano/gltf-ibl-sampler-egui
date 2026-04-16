@@ -1,4 +1,4 @@
 [submodule "glTF-IBL-Sampler"]
 	path = glTF-IBL-Sampler
-	url = https://github.com/pcwalton/glTF-IBL-Sampler.git
+	url = https://github.com/natepiano/glTF-IBL-Sampler.git
 	branch = lite
