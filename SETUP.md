@@ -8,17 +8,17 @@ needs nothing installed at all.
 
 ### Installation Steps
 
-### 1. Install Vulkan SDK
+#### 1. Install Vulkan SDK
 
 1. Visit the Vulkan SDK download page: https://vulkan.lunarg.com/sdk/home
 2. Select your operating system and download the latest version for MacOS
 3. Run the downloaded package installer
 
-### 2. Set Environment Variables
+#### 2. Set Environment Variables
 
 After installing the Vulkan SDK, add it to your path by modifying your shell configuration file:
 
-#### For macOS/Linux (zsh)
+##### For macOS (zsh)
 
 Add the following to your `~/.zshrc`:
 
@@ -35,7 +35,7 @@ Then apply the changes:
 source ~/.zshrc
 ```
 
-### 3. Clone and Run the Repository
+#### 3. Clone and Run the Repository
 
 1. Fork the repository on GitHub if you want to make and save your own changes
 2. Clone your fork (or the original repository):
@@ -51,16 +51,11 @@ cd gltf-ibl-sampler-egui
 cargo run --release
 ```
 
-## Troubleshooting
+### Troubleshooting
 
 - If you encounter errors about missing Vulkan components, ensure your environment variables are set correctly
 - Verify the Vulkan SDK is installed properly by running `vulkaninfo` in your terminal
 - For macOS users: Make sure you have run `source ~/.zshrc` or started a new terminal session after updating environment variables
-
-## Notes
-
-- The application requires a system with Vulkan support (either native or through MoltenVK on macOS)
-- Performance will be best on systems with dedicated GPUs
 
 
 ## Linux
@@ -121,22 +116,27 @@ The instance-side half is merely redundant rather than fatal:
 `VK_KHR_portability_enumeration` is implemented by the Khronos loader itself
 and *is* present on Linux.
 
-### Known defect: HDR input is clamped to LDR
+### How the input reaches the sampler
 
-The GUI destroys the dynamic range of its input before the sampler ever sees
-it, so maps generated through the window are built from an LDR image. Two
-independent causes, both measured against `image` 0.24 on a 2048x1024 Radiance
-file whose true peak is 344.0:
+The library loads the panorama itself, through STB, at full range. When the
+input is already a Radiance `.hdr` inside the requested maximum size, the GUI
+hands it that path unchanged, so the window and the upstream `cli` produce the
+same output from the same file.
 
-- `load_image` (`src/generator.rs`) calls `image::open`, which decodes a
-  Radiance `.hdr` to **`Rgb8`** — peak 1.0 before anything else happens.
-  Decoding through `image::codecs::hdr::HdrDecoder` instead yields `Rgb32F`
-  with the peak intact.
-- `reencode_input_image` then calls `DynamicImage::resize(..., Lanczos3)`
-  unconditionally, and in `image` 0.24 that clamps `f32` channels to 1.0 as
-  well. So fixing the decoder alone is not enough. It is also pointless work
-  for any input already inside `max_image_size`, which it upscales rather than
-  leaves alone.
+Anything else is decoded, resized to fit, and re-encoded to a temporary `.hdr`
+first. Two clamps used to live in that path and both are fixed: the decode went
+through a general reader that returned `Rgb8`, pinning the peak at 1.0, and now
+uses `HdrDecoder` for `Rgb32F`; the resize ran unconditionally and upscaled a
+2048x1024 panorama to 4096x2048, and now runs only when the image is genuinely
+too large.
 
-Calling `IBLSample` directly, as the upstream `cli` does, avoids both: the
-sampler's own STB loader reads the `.hdr` at full range.
+One limit remains. `image` 0.24 clamps `f32` channels to 1.0 during `resize`,
+so an HDR panorama *larger* than the requested maximum still loses its range on
+the way through. Raise the maximum above the input's size to avoid it, or use
+the upstream `cli`, which never resizes. Closing it properly needs a resampler
+that keeps `f32`.
+
+## Notes
+
+- The application requires a system with Vulkan support (either native or through MoltenVK on macOS)
+- Performance will be best on systems with dedicated GPUs

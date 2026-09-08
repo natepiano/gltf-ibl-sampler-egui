@@ -14,9 +14,10 @@ use crate::ToLocalizedString;
 use anyhow::Error;
 use derive_more::Display;
 use egui::Context;
+use image::codecs::hdr::HdrDecoder;
 use image::imageops::FilterType;
 use image::io::Reader;
-use image::{DynamicImage, ImageBuffer};
+use image::{DynamicImage, GenericImageView, ImageBuffer};
 use log::info;
 use rust_i18n::t;
 use serde::{Deserialize, Serialize};
@@ -244,14 +245,40 @@ pub(crate) fn generate(ctx: &Context, job: Job, output_progress: Arc<Mutex<Outpu
     });
 }
 
+/// The original path, for a file the sampler can already read as it stands: a
+/// Radiance `.hdr` whose dimensions are inside the requested bounds.
+///
+/// The library loads the panorama itself, through STB, at full range. Every
+/// step `reencode_input_image` would otherwise perform on such a file -- decode
+/// to a `DynamicImage`, resize, re-encode to a temporary `.hdr` -- can only
+/// lose information, and two of those steps currently do: see the comments on
+/// `load_image` and on the resize below.
+fn passthrough_input_path(job: &Job) -> Option<CString> {
+    let file = BufReader::new(File::open(&job.input_path).ok()?);
+    let metadata = HdrDecoder::new(file).ok()?.metadata();
+    if metadata.width > job.max_image_size || metadata.height > job.max_image_size {
+        return None;
+    }
+    CString::new(job.input_path.to_str()?).ok()
+}
+
 fn reencode_input_image(
     ctx: &Context,
     job: &Job,
     output_count: usize,
     output_progress: &Mutex<OutputProgress>,
 ) -> Result<CString, OutputError> {
+    if let Some(input_path) = passthrough_input_path(job) {
+        set_input_reencoding_status(
+            ctx,
+            InputReencodingStatus::Reencoded,
+            output_count,
+            output_progress,
+        );
+        return Ok(input_path);
+    }
+
     // Load image.
-    // TODO: We might be able to skip the reencoding part if this is an HDR image already.
     set_input_reencoding_status(
         ctx,
         InputReencodingStatus::Loading,
@@ -268,7 +295,16 @@ fn reencode_input_image(
         output_count,
         output_progress,
     );
-    input_image = input_image.resize(job.max_image_size, job.max_image_size, FilterType::Lanczos3);
+    // Only when the image is actually too large. `resize` in `image` 0.24 clamps
+    // `f32` channels to 1.0, so running it on an image that already fits would
+    // discard the input's dynamic range to no purpose. An oversized HDR input
+    // still loses its range here; the passthrough above is what spares the
+    // common case, and widening that would take a resampler that keeps `f32`.
+    let (width, height) = input_image.dimensions();
+    if width > job.max_image_size || height > job.max_image_size {
+        input_image =
+            input_image.resize(job.max_image_size, job.max_image_size, FilterType::Lanczos3);
+    }
 
     // Open temporary file.
     let mut input_image_writer = InputImageWriter {
@@ -454,9 +490,27 @@ impl From<IBLLib_Result> for OutputError {
 }
 
 pub(crate) fn load_image(path: &PathBuf) -> Result<DynamicImage, Error> {
-    // First, try `image`.
     let mut bytes = vec![];
     File::open(path)?.read_to_end(&mut bytes)?;
+
+    // Radiance `.hdr` first, through its own decoder. The general reader below
+    // accepts these files and returns `Rgb8`, which discards every value above
+    // 1.0 -- on a panorama whose true peak is in the hundreds that is most of
+    // the image's content. `HdrDecoder` keeps it, as `Rgb32F`.
+    if let Ok(decoder) = HdrDecoder::new(Cursor::new(&bytes)) {
+        let metadata = decoder.metadata();
+        if let Ok(pixels) = decoder.read_image_hdr() {
+            let mut channels = Vec::with_capacity(pixels.len() * 3);
+            for pixel in pixels {
+                channels.extend_from_slice(&pixel.0);
+            }
+            if let Some(buffer) = ImageBuffer::from_vec(metadata.width, metadata.height, channels) {
+                return Ok(DynamicImage::ImageRgb32F(buffer));
+            }
+        }
+    }
+
+    // Then the general reader.
     if let Ok(reader) = Reader::new(BufReader::new(Cursor::new(&bytes))).with_guessed_format() {
         if let Ok(image) = reader.decode() {
             return Ok(image);
@@ -572,5 +626,78 @@ impl ToLocalizedString for TargetFormat {
             TargetFormat::R16G16B16A16Sfloat => t!("output.target.format.16"),
             TargetFormat::R32G32B32A32Sfloat => t!("output.target.format.32"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{load_image, passthrough_input_path, Job};
+    use image::codecs::hdr::HdrEncoder;
+    use image::Rgb;
+    use std::io::Write;
+    use std::path::PathBuf;
+    use tempfile::Builder;
+
+    const PEAK: f32 = 100.0;
+
+    /// A 4x4 Radiance file with one pixel far above the LDR ceiling, written to
+    /// a temporary path that the caller keeps alive.
+    fn radiance_fixture() -> tempfile::NamedTempFile {
+        let mut pixels = vec![Rgb([0.25f32, 0.25, 0.25]); 16];
+        pixels[5] = Rgb([PEAK, PEAK, PEAK]);
+
+        let mut file = Builder::new().suffix(".hdr").tempfile().unwrap();
+        let mut bytes = vec![];
+        HdrEncoder::new(&mut bytes).encode(&pixels, 4, 4).unwrap();
+        file.write_all(&bytes).unwrap();
+        file.flush().unwrap();
+        file
+    }
+
+    fn job_for(path: &PathBuf, max_image_size: u32) -> Job {
+        Job {
+            input_path: path.clone(),
+            max_image_size,
+            outputs: vec![],
+        }
+    }
+
+    /// The decoder must keep values above 1.0. Reading a Radiance file through
+    /// the general reader returns `Rgb8` and pins the peak at exactly 1.0,
+    /// which is the defect this guards.
+    #[test]
+    fn load_image_keeps_values_above_one() {
+        let file = radiance_fixture();
+        let image = load_image(&file.path().to_path_buf()).unwrap();
+
+        let peak = image
+            .to_rgb32f()
+            .iter()
+            .copied()
+            .fold(f32::MIN, f32::max);
+
+        assert!(
+            peak > 50.0,
+            "peak was {peak}, so the input was clamped on decode"
+        );
+    }
+
+    /// A Radiance file inside the bounds goes to the sampler untouched.
+    #[test]
+    fn radiance_input_within_bounds_is_passed_through() {
+        let file = radiance_fixture();
+        let path = file.path().to_path_buf();
+
+        let passed = passthrough_input_path(&job_for(&path, 4096)).unwrap();
+        assert_eq!(passed.to_str().unwrap(), path.to_str().unwrap());
+    }
+
+    /// One that exceeds them does not, because it still has to be resized.
+    #[test]
+    fn oversized_radiance_input_is_not_passed_through() {
+        let file = radiance_fixture();
+        let path = file.path().to_path_buf();
+
+        assert!(passthrough_input_path(&job_for(&path, 2)).is_none());
     }
 }
