@@ -1,8 +1,12 @@
 # glTF IBL Sampler Setup Guide
 
-This guide explains how to set up and run the glTF IBL Sampler tool on a Mac.
+This guide explains how to set up and run the glTF IBL Sampler tool.
+[Mac](#mac) needs the LunarG Vulkan SDK installed by hand; [Linux](#linux)
+needs nothing installed at all.
 
-## Installation Steps
+## Mac
+
+### Installation Steps
 
 ### 1. Install Vulkan SDK
 
@@ -57,3 +61,82 @@ cargo run --release
 
 - The application requires a system with Vulkan support (either native or through MoltenVK on macOS)
 - Performance will be best on systems with dedicated GPUs
+
+
+## Linux
+
+Nothing is installed by hand and no `~/.zshrc` line is involved. `flake.nix` in
+this repository declares everything, so a checkout builds and runs as it
+stands:
+
+```sh
+git clone --recurse-submodules https://github.com/natepiano/gltf-ibl-sampler-egui.git
+cd gltf-ibl-sampler-egui
+nix develop --command cargo run --release
+```
+
+With direnv, `direnv allow` enters the same shell on `cd` and plain
+`cargo run --release` works.
+
+### Why there is no SDK step
+
+The Mac instructions above install the LunarG SDK for two separate reasons, and
+neither one applies here.
+
+Vulkan *headers* are not needed: `build.rs` compiles the sampler's C++ through
+the `cc` crate against the copies vendored in the `glTF-IBL-Sampler` submodule
+(`thirdparty/Vulkan-Headers`, `thirdparty/volk`, `thirdparty/stb`). There is no
+CMake step either — upstream dropped it.
+
+A Vulkan *loader* is needed, because volk calls `dlopen` on `libvulkan.so.1` at
+run time, and the shell puts `vulkan-loader` on `LD_LIBRARY_PATH`. The driver
+itself comes from the system, so a machine with a working GPU driver needs
+nothing further.
+
+### What the shell provides
+
+| | |
+|---|---|
+| `stdenv` C++ compiler | compiles the vendored sampler sources |
+| `rustPlatform.bindgenHook` | `LIBCLANG_PATH` and clang args for bindgen 0.69 |
+| `pkg-config` | finds the libraries below at build time |
+| `vulkan-loader` | volk `dlopen`s it at run time |
+| `libGL` | eframe 0.27's glow backend |
+| `wayland`, `libxkbcommon` | windowing and keyboard (winit) |
+| `libx11`, `libxcursor`, `libxi`, `libxrandr` | the X11 fallback (winit) |
+| `gtk3` | the file dialogs — `rfd` 0.12 defaults to its gtk3 backend on Linux, so `glib-sys` runs pkg-config for `glib-2.0` and the build fails without it |
+
+### MoltenVK and portability extensions
+
+`lib/source/vkHelper.cpp` opts in to portability drivers so that MoltenVK is
+visible on the Mac. Those three lines are guarded by `#ifdef __APPLE__`,
+because one of them is fatal anywhere else: `VK_KHR_portability_subset` is a
+device extension that only portability implementations expose, and asking a
+native driver for it makes `vkCreateDevice` return
+`VK_ERROR_EXTENSION_NOT_PRESENT` (-7). Off Apple the code falls back to
+upstream's behaviour, which enables no instance and no device extensions at
+all — correct for a sampler that renders headlessly and creates no swapchain.
+
+The instance-side half is merely redundant rather than fatal:
+`VK_KHR_portability_enumeration` is implemented by the Khronos loader itself
+and *is* present on Linux.
+
+### Known defect: HDR input is clamped to LDR
+
+The GUI destroys the dynamic range of its input before the sampler ever sees
+it, so maps generated through the window are built from an LDR image. Two
+independent causes, both measured against `image` 0.24 on a 2048x1024 Radiance
+file whose true peak is 344.0:
+
+- `load_image` (`src/generator.rs`) calls `image::open`, which decodes a
+  Radiance `.hdr` to **`Rgb8`** — peak 1.0 before anything else happens.
+  Decoding through `image::codecs::hdr::HdrDecoder` instead yields `Rgb32F`
+  with the peak intact.
+- `reencode_input_image` then calls `DynamicImage::resize(..., Lanczos3)`
+  unconditionally, and in `image` 0.24 that clamps `f32` channels to 1.0 as
+  well. So fixing the decoder alone is not enough. It is also pointless work
+  for any input already inside `max_image_size`, which it upscales rather than
+  leaves alone.
+
+Calling `IBLSample` directly, as the upstream `cli` does, avoids both: the
+sampler's own STB loader reads the `.hdr` at full range.
