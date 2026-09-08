@@ -15,6 +15,13 @@
 #   libGL                      eframe 0.27's glow backend, opened at run time
 #   wayland, libxkbcommon      windowing and keyboard (winit)
 #   libx11, libxcursor, libxi, libxrandr   the X11 fallback (winit)
+#   gtk3                       the file-open and file-save dialogs. rfd 0.12
+#                              defaults to its gtk3 backend on Linux, so
+#                              glib-sys runs pkg-config for glib-2.0 at build
+#                              time and the binary links GTK. Later rfd
+#                              releases default to xdg-portal and would not
+#                              need this; the pin here follows Cargo.toml
+#                              rather than changing it.
 #
 # rustPlatform.bindgenHook sets LIBCLANG_PATH and BINDGEN_EXTRA_CLANG_ARGS for
 # build.rs, which runs bindgen 0.69 over wrapper.h. The C++ compiler is
@@ -50,6 +57,7 @@
           libxcursor
           libxi
           libxrandr
+          gtk3
         ];
       in
       {
