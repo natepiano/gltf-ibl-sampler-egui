@@ -73,6 +73,21 @@
           }
           // lib.optionalAttrs stdenv.isLinux {
             LD_LIBRARY_PATH = lib.makeLibraryPath linuxLibraries;
+
+            # GTK looks its settings schemas up through XDG_DATA_DIRS, and the
+            # file dialogs abort without them:
+            #
+            #   GLib-GIO-ERROR: Settings schema
+            #   'org.gtk.Settings.FileChooser' is not installed
+            #
+            # gtk3's setup hook exports GSETTINGS_SCHEMAS_PATH but does not put
+            # it on XDG_DATA_DIRS, and a desktop session's own value is no help:
+            # it carries whichever GTK the host uses, which on a KDE machine is
+            # gtk4, while this shell links gtk3. Prepended rather than replaced,
+            # so the session's icon themes and .desktop files still resolve.
+            shellHook = ''
+              export XDG_DATA_DIRS="$GSETTINGS_SCHEMAS_PATH''${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}"
+            '';
           }
         );
       }
