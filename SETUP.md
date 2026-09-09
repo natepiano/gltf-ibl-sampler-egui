@@ -6,6 +6,14 @@ needs nothing installed at all.
 
 ## Mac
 
+> **The SDK is no longer installed on Nate's Mac.** It was removed on
+> 2026-09-08 once the sampler ran on natedev: it had never been used here (the
+> project has never been built on the Mac, and `libvulkan.dylib` was never read
+> after its own install date). Linux is the supported path now — see
+> [Linux](#linux), which needs nothing installed. These steps still work, but on
+> that machine they start with a 2.4 GB download rather than with a path that
+> already exists.
+
 ### Installation Steps
 
 #### 1. Install Vulkan SDK
